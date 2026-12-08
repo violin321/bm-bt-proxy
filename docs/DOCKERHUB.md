@@ -11,7 +11,7 @@ Byte-Muse 多源 BT 聚合中继，提供 Web 控制台、并发搜索、去重�
 ```yaml
 services:
   bm-bt-proxy:
-    image: violin321/bm-bt-proxy:1.10.1
+    image: violin321/bm-bt-proxy:1.10.2
     container_name: bm-bt-proxy
     restart: unless-stopped
     ports:
@@ -56,6 +56,7 @@ LTX 方案需将 Byte-Muse 默认排序设为 `uc`，保留原下载筛选；全
 
 ## 镜像与升级
 
+- `1.10.2`：修复搜索卡片中 AVDB 封面无法显示的问题。
 - `1.10.1`：移除源分类候选并清理旧缓存，保留磁链标签、影片风格和已有排序规则；静态资源带版本参数。
 - `1.10.0`：目录账号登录与排序设置整合。
 - `latest`：最近的 `main` 构建，可能包含后续文档或其他修改。

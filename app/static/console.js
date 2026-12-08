@@ -1506,21 +1506,25 @@
     for (const [itemIndex, item] of state.results.entries()) {
       const card = el("article", "result");
       const poster = el("div", "poster");
-      const url = coverUrl(item);
+      const origin = state.provenance[itemIndex];
+      const directUrl = coverUrl(item);
+      const url = origin?.cover_path || directUrl;
       if (url) {
         const img = el("img");
         img.alt = String(item.title || item.name || "搜索结果") + " · 封面";
         img.loading = "lazy";
         img.decoding = "async";
         img.referrerPolicy = "no-referrer";
-        img.addEventListener(
-          "error",
-          () => {
-            poster.replaceChildren(document.createTextNode("封面加载失败"));
-            poster.classList.add("missing");
-          },
-          { once: true },
-        );
+        let fallback = url !== directUrl && directUrl;
+        img.addEventListener("error", () => {
+          if (fallback) {
+            img.src = fallback;
+            fallback = "";
+            return;
+          }
+          poster.replaceChildren(document.createTextNode("封面加载失败"));
+          poster.classList.add("missing");
+        });
         img.src = url;
         poster.append(img);
       } else {
@@ -1530,7 +1534,6 @@
       const body = el("div", "result-body");
       const tags = el("div", "tags");
       tags.append(el("span", "tag", item.site || item.website || "来源未标注"));
-      const origin = state.provenance[itemIndex];
       if (origin) tags.append(el("span", "priority-tag", `${origin.source_name} · 优先级 ${origin.priority}`));
       if (origin?.ltx_evidence) {
         const tag = el("span", "tag positive", origin.ltx_evidence === "title" ? "LTX · 标题标记" : "LTX · 磁链标签");

@@ -8,7 +8,7 @@ import hmac
 import hashlib
 import sqlite3
 from copy import deepcopy
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from typing import List, Dict, Any, Optional
 from fastapi import FastAPI, Query, HTTPException, Body, Depends, Header, Request, status, Response, Cookie
 from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse
@@ -385,6 +385,39 @@ async def run_search(targets, keyword, profile="standard"):
     return targets, results, merged, elapsed
 
 
+def article_endpoint(source):
+    url = httpx.URL(source.url)
+    path = url.path.rstrip("/")
+    if source.source_type == "generic" and path.endswith("/api/v1/articles/torrents"):
+        return url.copy_with(path=path.removesuffix("/torrents"), query=None, fragment=None)
+
+
+@app.get("/api/covers/{source_id}/{article_id}", dependencies=[Depends(require_auth)])
+async def article_cover(source_id: str, article_id: str):
+    source = next((s for s in settings.sources if s.id == source_id), None)
+    base = article_endpoint(source) if source else None
+    if base is None or not re.fullmatch(r"[0-9]{1,20}", article_id):
+        raise HTTPException(404)
+    url = base.copy_with(path=f"{base.path}/{article_id}/cover")
+    try:
+        async with httpx.AsyncClient(verify=False, timeout=source.timeout) as client:
+            async with client.stream("GET", url, headers=source.headers) as upstream:
+                media = upstream.headers.get("content-type", "").partition(";")[0].strip().lower()
+                if upstream.status_code != 200 or media not in {
+                    "image/jpeg", "image/png", "image/webp", "image/gif", "image/avif", "image/bmp"
+                }:
+                    raise HTTPException(502, "上游未返回可用封面")
+                image = bytearray()
+                async for chunk in upstream.aiter_bytes():
+                    if len(image) + len(chunk) > 16 * 1024 * 1024:
+                        raise HTTPException(502, "上游封面超出大小限制")
+                    image.extend(chunk)
+    except httpx.HTTPError:
+        raise HTTPException(502, "上游封面请求失败") from None
+    return Response(bytes(image), media_type=media, headers={"Cache-Control": "private, max-age=300",
+                                                           "X-Content-Type-Options": "nosniff"})
+
+
 @app.post("/api/test", dependencies=[Depends(require_auth)])
 async def test_search(body: Dict[str, Any] = Body(...)):
     keyword = body.get("keyword", "")
@@ -402,6 +435,11 @@ async def test_search(body: Dict[str, Any] = Body(...)):
         return {"data": [], "details": [], "total_time_ms": 0}
 
     targets, results, merged, elapsed = await run_search(targets, str(keyword), profile)
+    article_sources = {s.id for s in targets if article_endpoint(s) is not None}
+    for item, origin in zip(merged["data"], merged["provenance"]):
+        article_id = str(item.get("id", ""))
+        if origin["source_id"] in article_sources and re.fullmatch(r"[0-9]{1,20}", article_id):
+            origin["cover_path"] = f"/api/covers/{quote(origin['source_id'], safe='')}/{article_id}"
     details = [{**{k: v for k, v in result.items() if k != "items"},
                 "resource_metadata": summarize_resources(result["items"])} for result in results]
     await asyncio.to_thread(request_stats.record, "test", str(keyword), targets, results, len(merged["data"]), elapsed)
