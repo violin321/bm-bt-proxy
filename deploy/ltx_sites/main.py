@@ -3,11 +3,11 @@ import asyncio
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException
-from playwright.async_api import Error as BrowserError, async_playwright
 
 from app.aggregation import dedup_key
 
@@ -22,8 +22,26 @@ def code_from(keyword):
     return code if re.fullmatch(r'[A-Z0-9]{2,12}-[0-9]{2,9}', code) else ''
 
 
-def snapshot(code):
-    return Path(os.environ.get('LTX_SNAPSHOT_DIR', '.preview-data/ltx-sites')) / (code + '.json')
+def snapshot(site, code):
+    root = Path(os.environ.get('LTX_SNAPSHOT_DIR', '.preview-data/ltx-sites'))
+    # Keep existing LTX Library snapshots readable at their original path.
+    directory = root if site == 'ltxlib' else root / site
+    return directory / (code + '.json')
+
+
+def save_snapshot(site, code, items):
+    if not items:
+        raise ValueError('没有可保存的资源')
+    dest = snapshot(site, code)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', dir=dest.parent, delete=False) as f:
+        try:
+            json.dump(items, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(f.name, dest)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
 
 
 def normalize(site, code, rows):
@@ -60,6 +78,8 @@ def normalize(site, code, rows):
 
 
 async def live(site, code):
+    from playwright.async_api import async_playwright
+
     host = HOSTS[site]
     path = '/search?q=' if site == 'fanza' else '/movie/'
     async with async_playwright() as driver:
@@ -110,8 +130,13 @@ async def search(site: str, keyword: str = ''):
     code = code_from(keyword)
     if not code:
         return {'data': []}
-    if site == 'ltxlib' and snapshot(code).is_file():
-        return {'data': json.loads(snapshot(code).read_text()), 'mode': 'snapshot'}
+    path = snapshot(site, code)
+    if path.is_file():
+        return {'data': json.loads(path.read_text()), 'mode': 'snapshot'}
+    if os.getenv('LTX_SNAPSHOT_ONLY') == '1':
+        return {'data': [], 'mode': 'snapshot_miss'}
+    from playwright.async_api import Error as BrowserError
+
     try:
         async with asyncio.timeout(35), SLOTS:
             return {'data': await live(site, code), 'mode': 'live'}
