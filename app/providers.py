@@ -89,6 +89,61 @@ def parse_jackett(value):
             "error": None if outcome == "complete" else "部分站点失败" if successes else "全部站点失败"}
 
 
+def text_value(value, fallback):
+    if isinstance(value, str) and value.strip():
+        return value
+    if value is not None and not isinstance(value, (dict, list, tuple, set)):
+        text = str(value)
+        if text.strip():
+            return text
+    return fallback
+
+
+def generic_id(item, source, index):
+    value = item.get("id")
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value.strip()):
+        parsed = int(value.strip())
+        if parsed < 2 ** 53:
+            return parsed
+    key = dedup_key(item)
+    seed = f"{source.id}:{key}" if key else f"{source.id}:{index}:{item.get('title') or item.get('name') or ''}"
+    return int(hashlib.sha256(seed.encode()).hexdigest()[:13], 16)
+
+
+def boolean_flag(value):
+    return value if type(value) is bool else False
+
+
+def normalize_generic_item(item, source, index):
+    # Byte-Muse parses the complete upstream array into a strict Torrent model.
+    # Missing defaults on one row otherwise discard every result from the source.
+    normalized = dict(item)
+    link = normalized.get("download_url")
+    if not isinstance(link, str) or not link.strip():
+        alternate = normalized.get("magnet")
+        link = alternate if isinstance(alternate, str) else ""
+    normalized["download_url"] = link
+    kind = normalized.get("type")
+    if not isinstance(kind, str) or not kind.strip():
+        scheme = link.partition(":")[0].strip().lower()
+        normalized["type"] = scheme if scheme in {"magnet", "ed2k"} else scheme or "file"
+    normalized["id"] = generic_id(normalized, source, index)
+    site_fallback = source.name if isinstance(source.name, str) and source.name.strip() else "upstream"
+    normalized["site"] = text_value(normalized.get("site"), site_fallback)
+    normalized["title"] = text_value(normalized.get("title") or normalized.get("name"), "未命名资源")
+    normalized["size_mb"] = float(number(normalized.get("size_mb")))
+    normalized["seeders"] = number(normalized.get("seeders"), integer=True)
+    for field in ("chinese", "uc", "uhd", "free"):
+        normalized[field] = boolean_flag(normalized.get(field))
+    return normalized
+
+
+def normalize_generic_items(rows, source):
+    return [normalize_generic_item(row, source, index) for index, row in enumerate(rows)]
+
+
 async def fetch_source(client, source, keyword):
     start = time.monotonic()
     result = dict(id=source.id, name=source.name, success=False, outcome="failed", status_code=None,
@@ -121,7 +176,7 @@ async def fetch_source(client, source, keyword):
                 items = value.get("data") if isinstance(value, dict) else value
                 if not isinstance(items, list) or any(not isinstance(i, dict) for i in items):
                     raise ValueError("上游响应应为数组或包含 data 数组的对象")
-                result.update(items=items, success=True, outcome="complete")
+                result.update(items=normalize_generic_items(items, source), success=True, outcome="complete")
             result["count"] = len(result["items"])
     except (TimeoutError, httpx.TimeoutException):
         result["error"] = "上游请求超时"
