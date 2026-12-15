@@ -7,6 +7,8 @@ import secrets
 import hmac
 import hashlib
 import sqlite3
+import tempfile
+from pathlib import Path
 from copy import deepcopy
 from urllib.parse import quote, urlparse
 from typing import List, Dict, Any, Optional
@@ -23,7 +25,7 @@ from app.config import (
     AppSettings,
     UpstreamSource,
     request_config,
-    public_source,
+    public_source as source_fields,
 )
 from app.stats import RequestStats, source_key
 from app.providers import fetch_source
@@ -239,6 +241,76 @@ async def detect_name(body: Dict[str, Any] = Body(...)):
 
     host_name = parsed.netloc or parsed.path.split("/")[0]
     return {"name": host_name or "BT源"}
+
+
+SITE_SESSIONS = Path('/run/bm-sites')
+SITE_URLS = {f'http://bm-bt-sites:27831/{site}/search': site for site in ('fanza', 'ltxlib')}
+
+
+def public_source(source):
+    fields = source_fields(source)
+    site = SITE_URLS.get(source.url)
+    if site and source.source_type == 'generic' and (SITE_SESSIONS / site).is_file():
+        fields.update(site_adapter=site, has_site_cookie=(SITE_SESSIONS / site).stat().st_size > 0,
+                      site_user_agent=site_user_agent(site))
+    return fields
+
+
+def site_user_agent(site):
+    path = SITE_SESSIONS / (site + '.ua')
+    return path.read_text().strip() if path.is_file() else ''
+
+
+def write_site_file(site, name, content):
+    target = SITE_SESSIONS / name
+    group = (SITE_SESSIONS / site).stat().st_gid
+    with tempfile.TemporaryDirectory(dir=SITE_SESSIONS) as directory:
+        draft = Path(directory) / name
+        draft.write_text(content)
+        os.chown(draft, -1, group)
+        draft.chmod(0o640)
+        draft.replace(target)
+
+
+@app.put('/api/sources/{source_id}/session', dependencies=[Depends(require_auth)])
+async def save_site_session(source_id: str, body: Dict[str, Any] = Body(...)):
+    source = next((s for s in settings.sources if s.id == source_id), None)
+    site = SITE_URLS.get(source.url) if source and source.source_type == 'generic' else None
+    if not site or body.get('site') != site or not (SITE_SESSIONS / site).is_file():
+        raise HTTPException(409, '请刷新数据源配置')
+    changes = {}
+    if 'cookie' in body or body.get('clear') is True:
+        cookie = body.get('cookie')
+        if body.get('clear') is True:
+            cookie = ''
+        elif not isinstance(cookie, str) or not cookie.strip() or len(cookie) > 8192:
+            raise HTTPException(422, '请填写登录 Cookie，最长 8192 个字符')
+        else:
+            cookie = cookie.strip()
+            for pair in cookie.split(';'):
+                name, sep, value = pair.strip().partition('=')
+                if not sep or not re.fullmatch(r'[a-zA-Z0-9_.-]+', name) or not re.fullmatch(r'[!-~]+', value):
+                    raise HTTPException(422, '请填写 name=value 格式的登录 Cookie')
+                if name.lower().startswith(('cf_', '__cf', '_cf')):
+                    raise HTTPException(422, '仅支持普通账号登录信息')
+        changes[site] = cookie
+    if 'user_agent' in body or body.get('clear_user_agent') is True:
+        ua = body.get('user_agent')
+        if body.get('clear_user_agent') is True:
+            ua = ''
+        elif not isinstance(ua, str) or not ua.strip() or len(ua) > 512:
+            raise HTTPException(422, '请填写 User-Agent，最长 512 个字符')
+        elif not re.fullmatch(r'[\x20-\x7e]+', ua.strip()):
+            raise HTTPException(422, 'User-Agent 只能使用 ASCII 字符')
+        else:
+            ua = ua.strip()
+        changes[site + '.ua'] = ua
+    if not changes:
+        raise HTTPException(422, '请填写 Cookie 或 User-Agent')
+    for name, content in changes.items():
+        write_site_file(site, name, content)
+    return {'has_site_cookie': (SITE_SESSIONS / site).stat().st_size > 0,
+            'site_user_agent': site_user_agent(site)}
 
 
 @app.get("/api/sources", dependencies=[Depends(require_auth)])

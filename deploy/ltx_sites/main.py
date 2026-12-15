@@ -1,11 +1,16 @@
 """Local exact-code source for the BM-BT generic JSON protocol."""
 import asyncio
+import hashlib
+import http.cookiejar
 import json
 import os
 import re
 import tempfile
+import time
+import urllib.request
+import uuid
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException
 
@@ -15,6 +20,59 @@ app = FastAPI(docs_url=None, redoc_url=None)
 HOSTS = {'fanza': 'fanza.fastcdn.dpdns.org', 'ltxlib': 'ltxlib.dpdns.org'}
 COLLECT = Path(__file__).with_name('collect.js').read_text()
 SLOTS = asyncio.Semaphore(2)
+FLARE_URL = os.getenv('FLARESOLVERR_URL', '').rstrip('/')
+FLARE_SITES = {s for s in os.getenv('FLARESOLVERR_SITES', 'fanza').split(',') if s}
+FLARE_TTL = 900
+API_URL = os.getenv('FANZA_API', 'https://api.sukebei.cv').rstrip('/')
+API_UA = 'Mozilla/5.0'
+API_TTL = 1500
+DEADLINE = 44
+DEFAULT_UA = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) '
+              'Chrome/152.0.0.0 Safari/537.36')
+CLEARANCE = {}
+TAG_NAMES = {'cracked': '去码', 'ltx': 'LTX破解', 'uncensored': '无码',
+             'fhd': 'FHD', 'hd': 'HD', 'zh_sub': '中文字幕'}
+API_SESSION = {'opener': None, 'expires': 0.0, 'cookie': '', 'agent': ''}
+API_LOCK = asyncio.Lock()
+UC_TAGS = ('去码', '无码', '去碼', '無碼', 'LTX破解')
+
+
+def _flare(payload):
+    request = urllib.request.Request(
+        FLARE_URL + '/v1', data=json.dumps(payload).encode(),
+        headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read())
+
+
+async def clearance(site, host):
+    """Cloudflare clearance cookies from FlareSolverr, cached per host."""
+    if not FLARE_URL or site not in FLARE_SITES:
+        return None, {}
+    cached = CLEARANCE.get(host)
+    if cached and time.monotonic() - cached[0] < FLARE_TTL:
+        return cached[1], cached[2]
+    session = 'bm-sites-' + uuid.uuid4().hex[:12]
+    try:
+        result = await asyncio.to_thread(_flare, {
+            'cmd': 'request.get', 'url': 'https://' + host + '/',
+            'session': session, 'maxTimeout': 45000})
+        solution = result.get('solution') or {}
+        if result.get('status') != 'ok' or not solution.get('cookies'):
+            raise HTTPException(502, 'Cloudflare 校验未完成')
+        cookies = [{'name': c['name'], 'value': c['value'], 'domain': c['domain'],
+                    'path': c['path'], 'secure': c.get('secure', True),
+                    'sameSite': c.get('sameSite', 'None')}
+                   for c in solution['cookies']]
+        CLEARANCE[host] = (time.monotonic(), solution.get('userAgent'), cookies)
+        return solution.get('userAgent'), cookies
+    finally:
+        await asyncio.to_thread(_flare, {'cmd': 'sessions.destroy', 'session': session})
+
+
+def drop_clearance(site, host):
+    if site in FLARE_SITES:
+        CLEARANCE.pop(host, None)
 
 
 def code_from(keyword):
@@ -77,50 +135,224 @@ def normalize(site, code, rows):
     return items
 
 
+def session_cookie(site):
+    directory = os.getenv('LTX_SESSION_DIR')
+    if directory:
+        return (Path(directory) / site).read_text().strip()
+    return os.getenv(site.upper() + '_SESSION_COOKIE', '').strip()
+
+
+def site_user_agent(site):
+    directory = os.getenv('LTX_SESSION_DIR')
+    if directory:
+        path = Path(directory) / (site + '.ua')
+        if path.is_file():
+            return path.read_text().strip()
+    return os.getenv(site.upper() + '_USER_AGENT', '').strip()
+
+
+INIT = ("Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
+        "try{localStorage.setItem('ltx.disclaimer','1')}catch(e){}")
+
+
+def browser_cookies(site, host, cookie, cleared):
+    cookies = []
+    for part in cookie.split(';'):
+        name, sep, value = part.strip().partition('=')
+        if not sep or not name:
+            continue
+        if name.lower().startswith(('cf_', '__cf', '_cf')):
+            raise HTTPException(400, '仅支持普通账号登录信息')
+        cookies.append({'name': name, 'value': value, 'domain': host,
+                        'path': '/', 'secure': True})
+    cookies.extend(cleared)
+    return cookies
+
+
+def challenged(page_url, html):
+    return '__cf_chl' in page_url or 'Just a moment' in html or '加载失败' in html
+
+
+def pow_nonce(salt, bits):
+    prefix = (salt + ':').encode()
+    nonce = 0
+    while True:
+        digest = hashlib.sha256(prefix + str(nonce).encode()).digest()
+        if int.from_bytes(digest[:4], 'big') >> (32 - bits) == 0:
+            return nonce
+        nonce += 1
+
+
+def api_call(opener, path, payload=None, user_agent=''):
+    headers = {'Accept': 'application/json', 'User-Agent': user_agent or API_UA}
+    data = None
+    if payload is not None:
+        headers['Content-Type'] = 'application/json'
+        data = json.dumps(payload).encode()
+    request = urllib.request.Request(API_URL + path, data=data, headers=headers)
+    try:
+        with opener.open(request, timeout=25) as response:
+            return response.status, response.read().decode()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode()
+
+
+def api_cookie_jar(cookie):
+    jar = http.cookiejar.CookieJar()
+    for part in cookie.split(';'):
+        name, sep, value = part.strip().partition('=')
+        if not sep or not name:
+            continue
+        if name.lower().startswith(('cf_', '__cf', '_cf')):
+            raise HTTPException(400, '仅支持普通账号登录信息')
+        jar.set_cookie(http.cookiejar.Cookie(
+            0, name, value, None, False, '.sukebei.cv', True, True,
+            '/', True, True, None, False, None, None, {}, False))
+    return jar
+
+
+def open_api_session(cookie, user_agent):
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(api_cookie_jar(cookie)))
+    status, body = api_call(opener, '/v1/ui/tick/a', user_agent=user_agent)
+    if status == 401 and 'IP_LOGIN_REQUIRED' in body:
+        if cookie:
+            raise HTTPException(502, 'FANZA 登录 Cookie 已失效或本机被限流，请更新后重试')
+        raise HTTPException(502, 'FANZA 接口限制了本机访问，请先在数据源里填写登录 Cookie')
+    if status != 200:
+        raise HTTPException(502, f'FANZA 接口校验失败（HTTP {status}）')
+    challenge = json.loads(body)
+    status, body = api_call(opener, '/v1/ui/tick/b', {
+        'challenge': challenge['challenge'], 'salt': challenge['salt'], 'bits': challenge['bits'],
+        'exp': challenge['exp'], 'sig': challenge['sig'],
+        'nonce': pow_nonce(challenge['salt'], challenge['bits'])}, user_agent=user_agent)
+    if status != 200:
+        raise HTTPException(502, f'FANZA 校验提交失败（HTTP {status}）')
+    return opener
+
+
+async def fanza_search(code):
+    cookie = session_cookie('fanza')
+    agent = site_user_agent('fanza') or API_UA
+    async with API_LOCK:
+        if (API_SESSION['opener'] is None or API_SESSION['cookie'] != cookie
+                or API_SESSION['agent'] != agent
+                or time.monotonic() >= API_SESSION['expires']):
+            try:
+                API_SESSION['opener'] = await asyncio.to_thread(open_api_session, cookie, agent)
+            except HTTPException:
+                raise
+            except (OSError, ValueError, KeyError) as error:
+                raise HTTPException(502, 'FANZA 接口校验未通过') from error
+            API_SESSION['cookie'] = cookie
+            API_SESSION['agent'] = agent
+            API_SESSION['expires'] = time.monotonic() + API_TTL
+        try:
+            status, body = await asyncio.to_thread(
+                api_call, API_SESSION['opener'], '/v1/ui/res?code=' + quote(code), None, agent)
+        except OSError as error:
+            API_SESSION['opener'] = None
+            raise HTTPException(502, 'FANZA 接口暂时不可用') from error
+    if status == 428:
+        API_SESSION['opener'] = None
+        raise HTTPException(502, 'FANZA 接口要求重新校验，请重试')
+    if status == 401 and 'IP_LOGIN_REQUIRED' in body:
+        API_SESSION['opener'] = None
+        if cookie:
+            raise HTTPException(502, 'FANZA 登录 Cookie 已失效或本机被限流，请更新后重试')
+        raise HTTPException(502, 'FANZA 接口限制了本机访问，请先在数据源里填写登录 Cookie')
+    if status != 200:
+        raise HTTPException(502, 'FANZA 接口暂时不可用')
+    try:
+        payload = json.loads(body)
+    except ValueError as error:
+        raise HTTPException(502, 'FANZA 接口返回异常') from error
+    rows = [{'link': link.get('uri', ''), 'title': link.get('file_name', ''),
+             'tags': [TAG_NAMES.get(tag, tag) for tag in link.get('tags') or []],
+             'size': f"{link['size_bytes'] / 1024 ** 2:.1f} MB" if link.get('size_bytes') else '',
+             'seeds': str(link.get('seeders') or '')}
+            for link in payload.get('links') or []]
+    items = normalize('fanza', code, rows)
+    for item in items:
+        if any(tag in UC_TAGS for tag in item['tags']):
+            item['uc'] = True
+    return items
+
+
 async def live(site, code):
     from playwright.async_api import async_playwright
 
     host = HOSTS[site]
     path = '/search?q=' if site == 'fanza' else '/movie/'
+    cookie = session_cookie(site)
     async with async_playwright() as driver:
-        browser = await driver.chromium.launch(channel=os.getenv('LTX_BROWSER_CHANNEL', 'chrome'))
+        browser = await driver.chromium.launch(
+            channel=os.getenv('LTX_BROWSER_CHANNEL', 'chrome') or None,
+            args=['--disable-blink-features=AutomationControlled'])
         try:
-            context = await browser.new_context()
-            cookie = os.getenv(site.upper() + '_SESSION_COOKIE', '')
-            if cookie:
-                cookies = []
-                for part in cookie.split(';'):
-                    name, sep, value = part.strip().partition('=')
-                    if not sep or not name:
-                        raise ValueError('Cookie 格式无效')
-                    cookies.append({'name': name, 'value': value, 'url': 'https://' + host, 'secure': True})
-                await context.add_cookies(cookies)
-            page = await context.new_page()
-            response = await page.goto('https://' + host + path + code, wait_until='domcontentloaded')
-            if response and response.status == 404:
-                return []
-            if response is None or response.status >= 400:
-                raise HTTPException(502, '站点拒绝访问或暂时不可用')
-            if site == 'fanza':
-                await page.wait_for_function("""() => /^\\/works\\/\\d+$/.test(location.pathname) ||
-                    document.querySelector('.container.page .empty__title, .card-grid .work-card__code-text')""", timeout=9000)
-                if urlsplit(page.url).path == '/search':
-                    if await page.locator('.empty button').count():
-                        raise HTTPException(502, '上游搜索失败')
-                    matches = page.locator('a[href^="/works/"]').filter(
-                        has=page.locator('.work-card__code-text', has_text=re.compile('^' + re.escape(code) + '$', re.I)))
-                    if not await matches.count():
-                        return []
-                    await matches.first.click()
-                    await page.wait_for_url(re.compile(r'^https://fanza\.fastcdn\.dpdns\.org/works/\d+$'))
-                await page.locator('.magnet-section .magnet-row__copy').first.wait_for(timeout=9000)
-            else:
-                await page.locator('.detail-hero button.copy-btn').wait_for(timeout=9000)
-            if urlsplit(page.url).hostname != host:
-                raise HTTPException(502, '站点跳转异常')
-            return normalize(site, code, await page.evaluate(COLLECT, {'site': site}))
+            for attempt in (1, 2):
+                ua, cleared = await clearance(site, host)
+                context = await browser.new_context(user_agent=ua or site_user_agent(site) or DEFAULT_UA)
+                try:
+                    await context.add_init_script(INIT)
+                    cookies = browser_cookies(site, host, cookie, cleared)
+                    if cookies:
+                        await context.add_cookies(cookies)
+                    items, html, page_url = await visit(context, site, host, path, code)
+                finally:
+                    await context.close()
+                if attempt == 1 and cleared and challenged(page_url, html):
+                    drop_clearance(site, host)
+                    continue
+                if challenged(page_url, html):
+                    raise HTTPException(502, '站点校验未通过或需要登录会话')
+                return items
+            raise HTTPException(502, '站点校验未通过')
         finally:
             await browser.close()
+
+
+async def visit(context, site, host, path, code):
+    from playwright.async_api import Error as BrowserError
+
+    page = await context.new_page()
+    blocked = []
+    page.on('response', lambda r: blocked.append(r.status)
+            if r.status in (401, 403) and 'fanza-api' in r.url else None)
+    response = await page.goto('https://' + host + path + code, wait_until='domcontentloaded')
+    if response and response.status == 404:
+        return [], '', page.url
+    if response is None or response.status >= 400:
+        raise HTTPException(502, '站点拒绝了本机访问，可能触发频率限制或需要登录')
+    if site == 'fanza':
+        await page.wait_for_function("""() => /^\\/works\\/\\d+$/.test(location.pathname) ||
+            document.querySelector('.container.page .empty__title, .card-grid .work-card__code-text')""", timeout=9000)
+        if urlsplit(page.url).path == '/search':
+            if await page.locator('.empty button').count():
+                return [], await page.content(), page.url
+            matches = page.locator('a[href^="/works/"]').filter(
+                has=page.locator('.work-card__code-text', has_text=re.compile('^' + re.escape(code) + '$', re.I)))
+            if not await matches.count():
+                return [], '', page.url
+            await matches.first.click()
+            await page.wait_for_url(re.compile(r'^https://fanza\.fastcdn\.dpdns\.org/works/\d+$'))
+        try:
+            await page.locator('.magnet-section .magnet-row__copy').first.wait_for(timeout=10000)
+        except BrowserError:
+            if blocked:
+                raise HTTPException(502, '站点限制了本机访问，需要登录会话或稍后重试') from None
+            return [], '', page.url
+    else:
+        try:
+            await page.locator('.detail-hero button.copy-btn').first.wait_for(timeout=10000)
+        except BrowserError:
+            if await page.locator('.gate-body').count():
+                raise HTTPException(502, '站点未通过年龄确认，请先在数据源里保存登录 Cookie') from None
+            return [], '', page.url
+    if urlsplit(page.url).hostname != host:
+        raise HTTPException(502, '站点跳转异常')
+    items = normalize(site, code, await page.evaluate(COLLECT, {'site': site}))
+    return items, '', page.url
 
 
 @app.get('/{site}/search')
@@ -135,10 +367,14 @@ async def search(site: str, keyword: str = ''):
         return {'data': json.loads(path.read_text()), 'mode': 'snapshot'}
     if os.getenv('LTX_SNAPSHOT_ONLY') == '1':
         return {'data': [], 'mode': 'snapshot_miss'}
+    if site == 'fanza' and API_URL:
+        return {'data': await fanza_search(code), 'mode': 'live'}
+    if os.getenv('LTX_SESSION_DIR') and not session_cookie(site):
+        return {'data': [], 'mode': 'snapshot_miss'}
     from playwright.async_api import Error as BrowserError
 
     try:
-        async with asyncio.timeout(35), SLOTS:
+        async with asyncio.timeout(DEADLINE), SLOTS:
             return {'data': await live(site, code), 'mode': 'live'}
     except (TimeoutError, BrowserError, ValueError):
         raise HTTPException(502, '作品查询未完成或资源格式不受支持') from None

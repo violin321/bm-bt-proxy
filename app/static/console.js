@@ -574,7 +574,7 @@
       name.append(el("h3", "", s.name || "未命名数据源"));
       if (!s.enabled) name.append(el("span", "tag", "已停用"));
       const labels = el("div", "source-labels");
-      labels.append(el("span", "tag", s.source_type === "jackett" ? "Jackett" : "通用 API"), el("span", "priority-tag", `优先级 ${s.priority ?? 100}`));
+      labels.append(el("span", "tag", sourceTypeLabel(s)), el("span", "priority-tag", `优先级 ${s.priority ?? 100}`));
       (s.tags || []).forEach(tag => labels.append(el("span", "tag", tag)));
       const url = el("code", "source-url", s.url);
       url.title = s.url;
@@ -1102,6 +1102,102 @@
     box.append(el("summary", "", `内部站点 ${success} / ${detail.indexers?.length || 0} 成功 · 跳过 ${detail.skipped_count || 0} 条无可用磁链记录`));
     (detail.indexers || []).slice(0, 200).forEach(i => {const line = el("div", "indexer-line");line.append(el("span", "", i.name),el("span", i.success ? "state-success" : "state-failed", i.success ? `${i.count} 条 · ${i.latency_ms} ms` : i.error || "失败"));box.append(line);});parent.append(box);
   }
+  function sourceTypeLabel(source) {
+    if (source.site_adapter === "fanza") return "网页适配器 · FANZA";
+    if (source.site_adapter === "ltxlib") return "网页适配器 · LTX Library";
+    return source.source_type === "jackett" ? "Jackett" : "通用 API";
+  }
+  function showSiteStatus(source) {
+    $("clearSiteCookie").hidden = !source.has_site_cookie;
+    $("siteStatus").textContent = source.has_site_cookie
+      ? "已保存，登录状态待验证。优先使用快照，未命中时尝试实时查询。"
+      : "当前仅查快照。保存普通账号 Cookie 后，未命中时尝试实时查询。";
+    $("siteUserAgent").value = source.site_user_agent || "";
+    $("clearSiteUa").hidden = !source.site_user_agent;
+    $("siteUaStatus").textContent = source.site_user_agent
+      ? "已保存自定义 User-Agent，实时查询使用该值。"
+      : "使用默认 Chrome User-Agent。";
+  }
+  async function persistSiteCookie(source, clear = false) {
+    const field = $("siteCookie");
+    const pairs = field.value.trim().replace(/^cookie:s*/i, "").split(";").map(pair => pair.trim()).filter(Boolean);
+    const cookie = clear ? "" : pairs.filter(pair => !/^(?:cf_|__cf|_cf)/i.test(pair)).join("; ");
+    if (!clear && !cookie) {
+      field.focus();
+      throw new Error(pairs.length ? "仅检测到 Cloudflare 验证项，请填写站点账号的登录 Cookie。" : "请填写登录 Cookie。");
+    }
+    field.disabled = true;
+    try {
+      const result = await post("/api/sources/" + encodeURIComponent(source.id) + "/session",
+        {site: source.site_adapter, cookie, clear}, "PUT");
+      source.has_site_cookie = result.has_site_cookie;
+      field.value = "";
+      showSiteStatus(source);
+      invalidateSourceTest(source.id);
+    } finally {
+      field.disabled = false;
+    }
+  }
+  async function saveSiteCookie(clear) {
+    const source = state.settings.sources.find(s => s.id === $("sourceId").value);
+    if (!source?.site_adapter || state.savingSource) return;
+    if (clear && !confirm("清除该站点的登录 Cookie？")) return;
+    state.savingSource = true;
+    message("sourceError", "");
+    try {
+      await persistSiteCookie(source, clear);
+      toast(clear ? "Cookie 已清除" : "Cookie 已保存");
+    } catch (error) {
+      message("sourceError", error.message, true);
+    } finally {
+      state.savingSource = false;
+    }
+  }
+  $("saveSiteCookie").onclick = () => saveSiteCookie(false);
+  $("clearSiteCookie").onclick = () => saveSiteCookie(true);
+  $("siteCookie").onkeydown = event => {
+    if (event.key === "Enter") {event.preventDefault(); saveSiteCookie(false);}
+  };
+  async function persistSiteUa(source, clear = false) {
+    const field = $("siteUserAgent");
+    const user_agent = clear ? "" : field.value.trim();
+    if (!clear && !user_agent) {
+      field.focus();
+      throw new Error("请填写 User-Agent。");
+    }
+    if (user_agent.length > 512) throw new Error("User-Agent 最长 512 个字符。");
+    if (/[^\x20-\x7e]/.test(user_agent)) throw new Error("User-Agent 只能使用 ASCII 字符。");
+    field.disabled = true;
+    try {
+      const result = await post("/api/sources/" + encodeURIComponent(source.id) + "/session",
+        clear ? {site: source.site_adapter, clear_user_agent: true} : {site: source.site_adapter, user_agent}, "PUT");
+      source.site_user_agent = result.site_user_agent || "";
+      showSiteStatus(source);
+      invalidateSourceTest(source.id);
+    } finally {
+      field.disabled = false;
+    }
+  }
+  async function saveSiteUa(clear) {
+    const source = state.settings.sources.find(s => s.id === $("sourceId").value);
+    if (!source?.site_adapter || state.savingSource) return;
+    if (clear && !confirm("清除该站点的 User-Agent？")) return;
+    state.savingSource = true;
+    message("sourceError", "");
+    try {
+      await persistSiteUa(source, clear);
+      toast(clear ? "User-Agent 已清除" : "User-Agent 已保存");
+    } catch (error) {
+      message("sourceError", error.message, true);
+    } finally {
+      state.savingSource = false;
+    }
+  }
+  $("saveSiteUa").onclick = () => saveSiteUa(false);
+  $("clearSiteUa").onclick = () => saveSiteUa(true);
+  $("siteUserAgent").onkeydown = event => {
+    if (event.key === "Enter") {event.preventDefault(); saveSiteUa(false);}
+  };
   function openSource(s) {
     if (!state.loaded) {
       toast("请先成功读取配置");
@@ -1120,6 +1216,11 @@
       ["formTimeout", "timeout"],
     ])
       if (s) $(id).value = s[key];
+    $("siteSession").hidden = !s?.site_adapter;
+    $("formSourceType").disabled = !!s?.site_adapter;
+    $("formUrl").readOnly = !!s?.site_adapter;
+    $("formSourceType").options[0].textContent = s?.site_adapter ? sourceTypeLabel(s) : "通用 API";
+    if (s?.site_adapter) showSiteStatus(s);
     $("formSourceType").value = s?.source_type || "generic";
     $("formPriority").value = s?.priority ?? 100;
     $("formTags").value = (s?.tags || []).join(", ");
@@ -1166,9 +1267,10 @@
     $("formName").focus();
   }
   $("sourceDialog").addEventListener("close", () => {
-    for (const id of ["formCatalogUsername", "formCatalogPassword", "formCatalogOtp", "formCatalogHeaders"]) $(id).value = "";
+    for (const id of ["siteCookie", "siteUserAgent", "formCatalogUsername", "formCatalogPassword", "formCatalogOtp", "formCatalogHeaders"]) $(id).value = "";
   });
   async function detect(force) {
+    if ($("formUrl").readOnly) return;
     const rawUrl = $("formUrl").value.trim();
     if (!rawUrl || (!force && $("formName").value.trim())) return;
     const url = normalizeUrl(rawUrl);
@@ -1266,7 +1368,17 @@
     await busy(
       $("saveSourceBtn"),
       async () => {
+        let cookieSaved = false;
+        let uaSaved = false;
         try {
+          if (previous?.site_adapter && $("siteCookie").value.trim()) {
+            await persistSiteCookie(previous);
+            cookieSaved = true;
+          }
+          if (previous?.site_adapter && $("siteUserAgent").value.trim() !== (previous.site_user_agent || "")) {
+            await persistSiteUa(previous);
+            uaSaved = true;
+          }
           const saved = await post(
             id ? "/api/sources/" + encodeURIComponent(id) : "/api/sources",
             data,
@@ -1276,9 +1388,12 @@
           else if (previous.priority !== saved.priority) message("searchStatus", "源优先级已改变，请重新搜索查看新的返回顺序。");
           $("sourceDialog").close();
           await load();
-          toast("数据源已保存");
+          const extra = [cookieSaved && "Cookie", uaSaved && "User-Agent"].filter(Boolean).join("、");
+          toast(extra ? extra + " 和数据源已保存" : "数据源已保存");
         } catch (error) {
-          message("sourceError", "保存失败：" + error.message, true);
+          const extra = [cookieSaved && "Cookie", uaSaved && "User-Agent"].filter(Boolean).join("、");
+          const prefix = extra ? extra + " 已保存，数据源保存失败：" : "保存失败：";
+          message("sourceError", prefix + error.message, true);
         } finally {
           state.savingSource = false;
           $("sourceDialog")
