@@ -26,7 +26,7 @@
 ```yaml
 services:
   bm-bt-proxy:
-    image: violin321/bm-bt-proxy:1.11.0
+    image: violin321/bm-bt-proxy:1.11.1
     container_name: bm-bt-proxy
     restart: unless-stopped
     ports:

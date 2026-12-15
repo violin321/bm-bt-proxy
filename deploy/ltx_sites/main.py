@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import http.cookiejar
 import json
+import logging
 import os
 import re
 import tempfile
@@ -36,6 +37,18 @@ API_SESSION = {'opener': None, 'expires': 0.0, 'cookie': '', 'agent': ''}
 API_LOCK = asyncio.Lock()
 UC_TAGS = ('去码', '无码', '去碼', '無碼', 'LTX破解')
 
+log = logging.getLogger('bm-bt-sites')
+if not log.handlers:
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+    log.addHandler(handler)
+    log.setLevel(os.getenv('BM_SITES_LOG_LEVEL', 'INFO'))
+    log.propagate = False
+
+
+def brief(text, limit=240):
+    return ' '.join(str(text or '').split())[:limit]
+
 
 def _flare(payload):
     request = urllib.request.Request(
@@ -59,6 +72,8 @@ async def clearance(site, host):
             'session': session, 'maxTimeout': 45000})
         solution = result.get('solution') or {}
         if result.get('status') != 'ok' or not solution.get('cookies'):
+            log.warning('flare %s status=%s message=%s', host, result.get('status'),
+                        brief(result.get('message')))
             raise HTTPException(502, 'Cloudflare 校验未完成')
         cookies = [{'name': c['name'], 'value': c['value'], 'domain': c['domain'],
                     'path': c['path'], 'secure': c.get('secure', True),
@@ -216,10 +231,12 @@ def open_api_session(cookie, user_agent):
         urllib.request.HTTPCookieProcessor(api_cookie_jar(cookie)))
     status, body = api_call(opener, '/v1/ui/tick/a', user_agent=user_agent)
     if status == 401 and 'IP_LOGIN_REQUIRED' in body:
+        log.warning('fanza tick/a HTTP 401 %s', brief(body))
         if cookie:
             raise HTTPException(502, 'FANZA 登录 Cookie 已失效或本机被限流，请更新后重试')
         raise HTTPException(502, 'FANZA 接口限制了本机访问，请先在数据源里填写登录 Cookie')
     if status != 200:
+        log.warning('fanza tick/a HTTP %s %s', status, brief(body))
         raise HTTPException(502, f'FANZA 接口校验失败（HTTP {status}）')
     challenge = json.loads(body)
     status, body = api_call(opener, '/v1/ui/tick/b', {
@@ -227,6 +244,7 @@ def open_api_session(cookie, user_agent):
         'exp': challenge['exp'], 'sig': challenge['sig'],
         'nonce': pow_nonce(challenge['salt'], challenge['bits'])}, user_agent=user_agent)
     if status != 200:
+        log.warning('fanza tick/b HTTP %s %s', status, brief(body))
         raise HTTPException(502, f'FANZA 校验提交失败（HTTP {status}）')
     return opener
 
@@ -252,20 +270,30 @@ async def fanza_search(code):
                 api_call, API_SESSION['opener'], '/v1/ui/res?code=' + quote(code), None, agent)
         except OSError as error:
             API_SESSION['opener'] = None
+            log.warning('fanza api %s transport error: %s: %s', code, type(error).__name__, error)
             raise HTTPException(502, 'FANZA 接口暂时不可用') from error
     if status == 428:
         API_SESSION['opener'] = None
+        log.warning('fanza api %s HTTP 428 %s', code, brief(body))
         raise HTTPException(502, 'FANZA 接口要求重新校验，请重试')
     if status == 401 and 'IP_LOGIN_REQUIRED' in body:
         API_SESSION['opener'] = None
+        log.warning('fanza api %s HTTP 401 %s', code, brief(body))
         if cookie:
             raise HTTPException(502, 'FANZA 登录 Cookie 已失效或本机被限流，请更新后重试')
         raise HTTPException(502, 'FANZA 接口限制了本机访问，请先在数据源里填写登录 Cookie')
+    if status == 404:
+        log.info('fanza api %s HTTP 404 %s', code, brief(body))
+        if 'unknown 番号' in body:
+            return []
+        raise HTTPException(502, 'FANZA 接口暂时不可用')
     if status != 200:
+        log.warning('fanza api %s HTTP %s %s', code, status, brief(body))
         raise HTTPException(502, 'FANZA 接口暂时不可用')
     try:
         payload = json.loads(body)
     except ValueError as error:
+        log.warning('fanza api %s bad json: %s', code, brief(body))
         raise HTTPException(502, 'FANZA 接口返回异常') from error
     rows = [{'link': link.get('uri', ''), 'title': link.get('file_name', ''),
              'tags': [TAG_NAMES.get(tag, tag) for tag in link.get('tags') or []],
@@ -305,6 +333,8 @@ async def live(site, code):
                     drop_clearance(site, host)
                     continue
                 if challenged(page_url, html):
+                    log.warning('%s %s challenge or login required url=%s body=%s',
+                                site, code, page_url, brief(html))
                     raise HTTPException(502, '站点校验未通过或需要登录会话')
                 return items
             raise HTTPException(502, '站点校验未通过')
@@ -323,6 +353,7 @@ async def visit(context, site, host, path, code):
     if response and response.status == 404:
         return [], '', page.url
     if response is None or response.status >= 400:
+        log.warning('%s %s page HTTP %s', site, code, response.status if response else None)
         raise HTTPException(502, '站点拒绝了本机访问，可能触发频率限制或需要登录')
     if site == 'fanza':
         await page.wait_for_function("""() => /^\\/works\\/\\d+$/.test(location.pathname) ||
@@ -340,6 +371,7 @@ async def visit(context, site, host, path, code):
             await page.locator('.magnet-section .magnet-row__copy').first.wait_for(timeout=10000)
         except BrowserError:
             if blocked:
+                log.warning('%s %s blocked by API responses: %s', site, code, blocked)
                 raise HTTPException(502, '站点限制了本机访问，需要登录会话或稍后重试') from None
             return [], '', page.url
     else:
@@ -361,20 +393,29 @@ async def search(site: str, keyword: str = ''):
         raise HTTPException(404)
     code = code_from(keyword)
     if not code:
+        log.info('%s ignored keyword without code: %s', site, brief(keyword, 60))
         return {'data': []}
+    started = time.monotonic()
     path = snapshot(site, code)
     if path.is_file():
         return {'data': json.loads(path.read_text()), 'mode': 'snapshot'}
     if os.getenv('LTX_SNAPSHOT_ONLY') == '1':
         return {'data': [], 'mode': 'snapshot_miss'}
-    if site == 'fanza' and API_URL:
-        return {'data': await fanza_search(code), 'mode': 'live'}
-    if os.getenv('LTX_SESSION_DIR') and not session_cookie(site):
-        return {'data': [], 'mode': 'snapshot_miss'}
-    from playwright.async_api import Error as BrowserError
-
     try:
-        async with asyncio.timeout(DEADLINE), SLOTS:
-            return {'data': await live(site, code), 'mode': 'live'}
-    except (TimeoutError, BrowserError, ValueError):
-        raise HTTPException(502, '作品查询未完成或资源格式不受支持') from None
+        if site == 'fanza' and API_URL:
+            items = await fanza_search(code)
+        else:
+            if os.getenv('LTX_SESSION_DIR') and not session_cookie(site):
+                return {'data': [], 'mode': 'snapshot_miss'}
+            async with asyncio.timeout(DEADLINE), SLOTS:
+                items = await live(site, code)
+    except HTTPException as error:
+        log.warning('%s %s failed HTTP %s: %s (%.2fs)', site, code, error.status_code,
+                    error.detail, time.monotonic() - started)
+        raise
+    except Exception as error:
+        log.warning('%s %s failed: %s: %s (%.2fs)', site, code,
+                    type(error).__name__, error, time.monotonic() - started)
+        raise HTTPException(502, '作品查询未完成或资源格式不受支持') from error
+    log.info('%s %s live items=%d (%.2fs)', site, code, len(items), time.monotonic() - started)
+    return {'data': items, 'mode': 'live'}
