@@ -11,7 +11,7 @@ Byte-Muse 多源 BT 聚合中继，提供 Web 控制台、并发搜索、去重�
 ```yaml
 services:
   bm-bt-proxy:
-    image: violin321/bm-bt-proxy:1.10.2
+    image: violin321/bm-bt-proxy:1.11.0
     container_name: bm-bt-proxy
     restart: unless-stopped
     ports:
@@ -51,11 +51,13 @@ BT_JSON_DATA: ""
 - 原有目录认证配置保留兼容；磁链标签直接从搜索中积累，不再读取 AVDB / 修仙文章分类或 Jackett 分类目录。
 - 可选独立 DB Online 适配器，提供资源及缓存影片风格；不包含在主镜像中。
 - 独立 LTX 优选接口 `/api/torrents/ltx`，只保留严格 `uc=true` 的资源，优先明确 LTX 标记，同时保留其他无码候选。
+- 可选 FANZA / LTX Library 网页适配器：按站点保存登录 Cookie 与 User-Agent，FANZA 可通过 FlareSolverr 处理 Cloudflare 校验。
 
 LTX 方案需将 Byte-Muse 默认排序设为 `uc`，保留原下载筛选；全部候选不合格时希望停止，使用 Byte-Muse 严格模式。上游 LTX 标签不证明实际使用的模型。[完整接入与边界](https://github.com/violin321/bm-bt-proxy/blob/main/docs/LTX-PREFERRED-20261108.md)
 
 ## 镜像与升级
 
+- `1.11.0`：新增 FANZA / LTX Library 网页搜索适配器，数据源支持按站点保存登录 Cookie 与 User-Agent。
 - `1.10.2`：修复搜索卡片中 AVDB 封面无法显示的问题。
 - `1.10.1`：移除源分类候选并清理旧缓存，保留磁链标签、影片风格和已有排序规则；静态资源带版本参数。
 - `1.10.0`：目录账号登录与排序设置整合。

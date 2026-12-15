@@ -6,9 +6,9 @@
     <meta name="theme-color" content="#ffffff" />
     <title>运行概览 · BM-BT-Proxy</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/static/theme.css?v=1.10.2" />
-    <link rel="stylesheet" href="/static/dashboard.css?v=1.10.2" />
-    <script src="/static/console.js?v=1.10.2" defer></script>
+    <link rel="stylesheet" href="/static/theme.css?v=1.11.0" />
+    <link rel="stylesheet" href="/static/dashboard.css?v=1.11.0" />
+    <script src="/static/console.js?v=1.11.0" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main">跳至主要内容</a>
@@ -416,6 +416,17 @@
           <input id="sourceId" type="hidden" />
           <div class="drawer-section-heading"><span class="step-label">01</span><h3>基本配置</h3></div>
           <label class="field" for="formSourceType">数据源类型<select id="formSourceType"><option value="generic">通用 API</option><option value="jackett">Jackett</option></select></label>
+          <div id="siteSession" hidden>
+            <label class="field">登录 Cookie<input type="password" id="siteCookie" autocomplete="off" maxlength="8192" placeholder="name=value" /></label>
+            <p class="hint">浏览器会在提交前移除 Cloudflare 验证项。</p>
+            <p class="hint" id="siteStatus" role="status"></p>
+            <button type="button" class="btn subtle" id="saveSiteCookie">保存 Cookie</button>
+            <button type="button" class="text-link" id="clearSiteCookie">清除 Cookie</button>
+            <label class="field">User-Agent<input type="text" id="siteUserAgent" autocomplete="off" maxlength="512" placeholder="留空使用默认 Chrome UA" spellcheck="false" /></label>
+            <p class="hint" id="siteUaStatus" role="status"></p>
+            <button type="button" class="btn subtle" id="saveSiteUa">保存 UA</button>
+            <button type="button" class="text-link" id="clearSiteUa">清除 UA</button>
+          </div>
           <label
             class="field"
             for="formName"
