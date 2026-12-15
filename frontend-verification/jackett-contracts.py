@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from app.config import UpstreamSource, AppSettings, request_config
 from app.stats import RequestStats, source_key
 from app.aggregation import dedup_key, merge_results
-from app.providers import fetch_source, parse_jackett
+from app.providers import fetch_source, normalize_generic_items, parse_jackett
 
 HASH = 'a' * 40
 MAGNET = 'magnet:?xt=urn:btih:' + HASH
@@ -104,6 +104,56 @@ class JackettContracts(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             r = await fetch_source(client, src, 'fixture')
             self.assertFalse(r['success'])
+
+    async def test_generic_rows_match_consumer_schema_and_keep_metadata(self):
+        required = {'id', 'site', 'type', 'size_mb', 'seeders', 'title',
+                    'chinese', 'uc', 'uhd', 'free', 'download_url'}
+        rows = [
+            {'id': 2041000, 'site': 'avdb', 'title': 'complete magnet',
+             'download_url': 'magnet:?xt=urn:btih:' + 'a' * 40, 'type': 'magnet',
+             'size_mb': 7966.0, 'seeders': 66, 'chinese': True, 'uc': True,
+             'uhd': False, 'free': True, 'tags': ['字幕']},
+            {'id': 1261271, 'site': 'sehuatang', 'title': 'sparse magnet',
+             'download_url': 'magnet:?xt=urn:btih:' + 'c' * 40},
+            {'id': 'custom-id', 'title': 42,
+             'download_url': 'ed2k://|file|fixture|1024|' + 'b' * 32 + '|/',
+             'seeders': '7', 'free': 1, 'uc': 'true'},
+            {'title': 'magnet alias', 'magnet': 'magnet:?xt=urn:btih:' + 'd' * 40,
+             'size_mb': 'invalid'},
+        ]
+
+        async def handler(request):
+            return httpx.Response(200, json={'data': rows})
+
+        generic = source(source_type='generic', url='http://upstream.test/search')
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await fetch_source(client, generic, 'IPX-726')
+        self.assertTrue(result['success'])
+        self.assertEqual(result['count'], 4)
+        self.assertEqual(result['items'][0], rows[0])
+        for row in result['items']:
+            self.assertLessEqual(required, set(row))
+            self.assertIs(type(row['id']), int)
+            self.assertIs(type(row['site']), str)
+            self.assertIs(type(row['type']), str)
+            self.assertIs(type(row['title']), str)
+            self.assertIs(type(row['download_url']), str)
+            self.assertIs(type(row['size_mb']), float)
+            self.assertIs(type(row['seeders']), int)
+            for field in ('chinese', 'uc', 'uhd', 'free'):
+                self.assertIs(type(row[field]), bool)
+        sparse = result['items'][1]
+        self.assertEqual((sparse['type'], sparse['size_mb'], sparse['seeders'], sparse['free']),
+                         ('magnet', 0.0, 0, False))
+        fallback = result['items'][2]
+        self.assertLess(fallback['id'], 2 ** 53)
+        self.assertEqual((fallback['type'], fallback['title'], fallback['seeders'], fallback['free'], fallback['uc']),
+                         ('ed2k', '42', 7, False, False))
+        alias = result['items'][3]
+        self.assertLess(alias['id'], 2 ** 53)
+        self.assertEqual((alias['type'], alias['site'], alias['download_url'], alias['size_mb']),
+                         ('magnet', 'Jackett', rows[3]['magnet'], 0.0))
+        self.assertEqual(normalize_generic_items([result['items'][0]], generic)[0], result['items'][0])
 
 
 class MergeContracts(unittest.TestCase):
