@@ -28,7 +28,7 @@ from app.config import (
     public_source as source_fields,
 )
 from app.stats import RequestStats, source_key
-from app.providers import fetch_source
+from app.providers import SITE_URLS, fetch_source
 from app.aggregation import merge_results
 from app.resource_metadata import summarize_resources
 from app.label_catalog import LabelCatalog
@@ -244,7 +244,6 @@ async def detect_name(body: Dict[str, Any] = Body(...)):
 
 
 SITE_SESSIONS = Path('/run/bm-sites')
-SITE_URLS = {f'http://bm-bt-sites:27831/{site}/search': site for site in ('fanza', 'ltxlib')}
 
 
 def public_source(source):

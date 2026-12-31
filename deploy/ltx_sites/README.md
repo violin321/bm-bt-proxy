@@ -14,15 +14,15 @@ python -m uvicorn deploy.ltx_sites.main:app --host 127.0.0.1 --port 27831
 | FANZA | `http://127.0.0.1:27831/fanza/search` |
 | LTX Library | `http://127.0.0.1:27831/ltxlib/search` |
 
-输入完整番号，例如 `HNBR-018`、`IPX-811`。适配器读取详情页当前作品的复制按钮，可返回磁链和 ED2K。FANZA 使用搜索栏对应的查询页，LTX Library 按番号打开详情页。逐条保留资源标签；LTX 优选沿用 BM-BT 的明确无码标记要求。
+输入完整番号，例如 `HNBR-018`、`IPX-811`。FANZA 默认通过 Sukebei 的按番号 HTML 搜索返回磁链；LTX Library 读取详情页当前作品的复制按钮，可返回磁链和 ED2K。逐条保留资源标签；LTX 优选沿用 BM-BT 的明确无码标记要求。
 
 如需普通登录会话，通过本地环境变量 `FANZA_SESSION_COOKIE` 或 `LTXLIB_SESSION_COOKIE` 传入各站自己的 `name=value; name2=value2`。会话只注入对应网站的浏览器上下文，每次搜索后关闭。不要把值填入 BM-BT 通用请求头。适配器遇到站点拒绝访问时返回上游错误。
 
-### FlareSolverr 与 FANZA 直连接口
+### FlareSolverr 与 FANZA 数据源
 
-`FLARESOLVERR_URL`（如 `http://flare:8191`）开启 Cloudflare 校验：适配器先向 FlareSolverr 取回该站的 clearance Cookie 和 UA，缓存 900 秒，再注入 Chromium 上下文；页面仍被拦截时丢弃缓存重试一次。`FLARESOLVERR_SITES` 指定启用站点，默认 `fanza`。
+`FLARESOLVERR_URL`（如 `http://flare:8191`）开启 Cloudflare 校验：适配器先向 FlareSolverr 取回该站的 clearance Cookie 和 UA（未检测到校验时允许无 Cookie），缓存 900 秒，再注入 Chromium 上下文；页面仍被拦截时丢弃缓存重试一次。`FLARESOLVERR_SITES` 指定启用站点，默认 `fanza`；LTX Library 网页查询需加入 `ltxlib`。
 
-FANZA 实时查询默认走 `FANZA_API`（默认 `https://api.sukebei.cv`）：先完成站方 `tick` 工作量证明换取会话 Cookie（额度 30 次 / 1800 秒），再请求 `/v1/ui/res?code=番号` 取回磁链与 ED2K 列表，按标签映射 `uc`。该接口对同 IP 的高频请求会返回 `IP_LOGIN_REQUIRED`，此时适配器返回 502 并提示需要登录会话或稍后重试。
+FANZA 实时查询默认走 `https://sukebei.nyaa.si` 的按番号 HTML 搜索（可用 `SUKEBEI_URL` 覆盖）：解析磁链、大小和做种数，按标题中的明确标记映射 `无码`、`中文字幕`、`FHD`/`HD`；`uc` 只由明确的 `无码`/`無碼`/`uncensored` 标记决定。仍可通过设置 `FANZA_API` 切回旧 API 接口；旧接口当前会被 Cloudflare 拦截。
 
 LTX Library 也支持从本机 Orca 中已打开的作品页导入。先运行 `orca tab list` 找到该页的 ID，再执行：
 

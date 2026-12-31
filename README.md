@@ -11,7 +11,7 @@
 - **搜索结果排序**：将资源属性、磁链标签和影片风格加入同一排序队列；默认关闭，保存后生效。已移除源分类候选及其自动收集。
 - **目录登录**：AVDB / 修仙兼容源可用账号密码取得目录会话，支持 AVDB 二次验证码；保留高级 Cookie / Authorization 方式。仅保存已校验的会话，账号密码和验证码不落盘。
 - **LTX 优选**：独立接口优先返回带明确 LTX 标记的无码资源，保留其他无码候选供 Byte-Muse 筛选后兜底。
-- **站点适配器**：FANZA 与 LTX Library 网页适配器按番号查询磁链／ED2K，支持按站点保存登录 Cookie 与 User-Agent，可用 FlareSolverr 处理 FANZA 的 Cloudflare 校验。
+- **站点适配器**：FANZA 通过 Sukebei 按番号查询磁链，LTX Library 网页适配器查询磁链／ED2K；支持按站点保存登录 Cookie 与 User-Agent，LTX Library 可用 FlareSolverr 处理 Cloudflare 校验。
 
 ![运行概览演示](docs/images/overview-demo.png)
 
@@ -26,7 +26,7 @@
 ```yaml
 services:
   bm-bt-proxy:
-    image: violin321/bm-bt-proxy:1.11.2
+    image: violin321/bm-bt-proxy:1.12.0
     container_name: bm-bt-proxy
     restart: unless-stopped
     ports:
