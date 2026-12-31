@@ -10,6 +10,7 @@ import tempfile
 import time
 import urllib.request
 import uuid
+from html import unescape
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -24,7 +25,8 @@ SLOTS = asyncio.Semaphore(2)
 FLARE_URL = os.getenv('FLARESOLVERR_URL', '').rstrip('/')
 FLARE_SITES = {s for s in os.getenv('FLARESOLVERR_SITES', 'fanza').split(',') if s}
 FLARE_TTL = 900
-API_URL = os.getenv('FANZA_API', 'https://api.sukebei.cv').rstrip('/')
+API_URL = os.getenv('FANZA_API', '').rstrip('/')
+SUKEBEI_URL = os.getenv('SUKEBEI_URL', 'https://sukebei.nyaa.si').rstrip('/')
 API_UA = 'Mozilla/5.0'
 API_TTL = 1500
 DEADLINE = 44
@@ -59,7 +61,7 @@ def _flare(payload):
 
 
 async def clearance(site, host):
-    """Cloudflare clearance cookies from FlareSolverr, cached per host."""
+    """Cloudflare clearance and UA from FlareSolverr, cached per host."""
     if not FLARE_URL or site not in FLARE_SITES:
         return None, {}
     cached = CLEARANCE.get(host)
@@ -71,14 +73,16 @@ async def clearance(site, host):
             'cmd': 'request.get', 'url': 'https://' + host + '/',
             'session': session, 'maxTimeout': 45000})
         solution = result.get('solution') or {}
-        if result.get('status') != 'ok' or not solution.get('cookies'):
+        solution_status = solution.get('status')
+        if (result.get('status') != 'ok' or not isinstance(solution_status, int)
+                or not 200 <= solution_status < 400):
             log.warning('flare %s status=%s message=%s', host, result.get('status'),
                         brief(result.get('message')))
             raise HTTPException(502, 'Cloudflare 校验未完成')
         cookies = [{'name': c['name'], 'value': c['value'], 'domain': c['domain'],
                     'path': c['path'], 'secure': c.get('secure', True),
                     'sameSite': c.get('sameSite', 'None')}
-                   for c in solution['cookies']]
+                   for c in solution.get('cookies') or []]
         CLEARANCE[host] = (time.monotonic(), solution.get('userAgent'), cookies)
         return solution.get('userAgent'), cookies
     finally:
@@ -139,9 +143,13 @@ def normalize(site, code, rows):
             if not row['title']:
                 item['title'] = unquote(ed2k[1])
         else:
-            size = re.search(r'(\d+(?:\.\d+)?)\s*(GB|MB|G|M)\b', row['size'], re.I)
+            size = re.search(r'(\d+(?:\.\d+)?)\s*(TiB|GiB|MiB|KiB|TB|GB|MB|KB|T|G|M|K)\b',
+                             row['size'], re.I)
             if size:
-                item['size_mb'] = float(size[1]) * (1024 if size[2].upper().startswith('G') else 1)
+                unit = size[2].upper()
+                factor = (1024 ** 2 if unit.startswith('T') else 1024 if unit.startswith('G')
+                          else 1 / 1024 if unit.startswith('K') else 1)
+                item['size_mb'] = float(size[1]) * factor
         seed = re.search(r'\d+', row.get('seeds', ''))
         if seed:
             item['seeders'] = int(seed[0])
@@ -249,7 +257,7 @@ def open_api_session(cookie, user_agent):
     return opener
 
 
-async def fanza_search(code):
+async def fanza_api_search(code):
     cookie = session_cookie('fanza')
     agent = site_user_agent('fanza') or API_UA
     async with API_LOCK:
@@ -307,6 +315,72 @@ async def fanza_search(code):
     return items
 
 
+def sukebei_tags(title):
+    lower = title.lower()
+    tags = []
+    if any(marker in lower for marker in ('无码', '無碼', 'uncensored')):
+        tags.append('无码')
+    if '中文字幕' in title or '中字' in title:
+        tags.append('中文字幕')
+    if re.search(r'(?<![a-z0-9])fhd(?![a-z0-9])', lower):
+        tags.append('FHD')
+    elif re.search(r'(?<![a-z0-9])hd(?![a-z0-9])', lower):
+        tags.append('HD')
+    return tags
+
+
+def sukebei_rows(page):
+    rows = []
+    for row in re.findall(r'<tr[^>]*class="(?:default|success|danger)"[^>]*>(.*?)</tr>',
+                          page, re.S | re.I):
+        title_match = re.search(r'<a href="/view/\d+"[^>]*>(.*?)</a>', row, re.S | re.I)
+        magnet_match = re.search(r'href="(magnet:\?[^"]+)"', row, re.I)
+        cells = re.findall(r'<td[^>]*>(.*?)</td>', row, re.S | re.I)
+        if not title_match or not magnet_match or len(cells) < 6:
+            continue
+        title = unescape(re.sub(r'<[^>]+>', '', title_match.group(1))).strip()
+        rows.append({
+            'link': unescape(magnet_match.group(1)),
+            'title': title,
+            'tags': sukebei_tags(title),
+            'size': unescape(re.sub(r'<[^>]+>', '', cells[3])).strip(),
+            'seeds': unescape(re.sub(r'<[^>]+>', '', cells[5])).strip(),
+        })
+    return rows
+
+
+def sukebei_match(title, code):
+    pattern = r'(?<![A-Za-z0-9])' + re.escape(code) + r'(?![A-Za-z0-9])'
+    return re.search(pattern, title, re.I) is not None
+
+
+def fetch_sukebei(code):
+    request = urllib.request.Request(
+        SUKEBEI_URL + '/?f=0&c=0_0&q=' + quote(code),
+        headers={'User-Agent': DEFAULT_UA, 'Accept': 'text/html'})
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            return response.read().decode('utf-8', 'replace')
+    except urllib.error.HTTPError as error:
+        log.warning('sukebei %s HTTP %s', code, error.code)
+        raise HTTPException(502, f'Sukebei 搜索失败（HTTP {error.code}）') from None
+    except OSError as error:
+        log.warning('sukebei %s transport error: %s: %s', code, type(error).__name__, error)
+        raise HTTPException(502, 'Sukebei 搜索暂时不可用') from error
+
+
+async def sukebei_search(code):
+    page = await asyncio.to_thread(fetch_sukebei, code)
+    rows = [row for row in sukebei_rows(page) if sukebei_match(row['title'], code)]
+    return normalize('fanza', code, rows)
+
+
+async def fanza_search(code):
+    if API_URL:
+        return await fanza_api_search(code)
+    return await sukebei_search(code)
+
+
 async def live(site, code):
     from playwright.async_api import async_playwright
 
@@ -342,19 +416,32 @@ async def live(site, code):
             await browser.close()
 
 
+class DetailPageMissing(Exception):
+    """The detail URL returned 404 before any resource list was available."""
+
+
 async def visit(context, site, host, path, code):
-    from playwright.async_api import Error as BrowserError
+    from playwright.async_api import TimeoutError as BrowserTimeout
 
     page = await context.new_page()
     blocked = []
-    page.on('response', lambda r: blocked.append(r.status)
-            if r.status in (401, 403) and 'fanza-api' in r.url else None)
+
+    def record_failure(response):
+        url = urlsplit(response.url)
+        is_site_api = url.hostname == host and url.path.startswith(('/api/', '/v1/'))
+        if response.status in (401, 403, 429) and (is_site_api or url.hostname == 'fanza-api.fastcdn.dpdns.org'):
+            blocked.append(response.status)
+
+    page.on('response', record_failure)
     response = await page.goto('https://' + host + path + code, wait_until='domcontentloaded')
     if response and response.status == 404:
-        return [], '', page.url
+        log.info('%s %s page HTTP 404', site, code)
+        if site == 'ltxlib':
+            raise DetailPageMissing
+        raise HTTPException(502, '搜索页面不存在（HTTP 404）')
     if response is None or response.status >= 400:
         log.warning('%s %s page HTTP %s', site, code, response.status if response else None)
-        raise HTTPException(502, '站点拒绝了本机访问，可能触发频率限制或需要登录')
+        raise HTTPException(502, f'站点页面请求失败（HTTP {response.status if response else "未知"}）')
     if site == 'fanza':
         await page.wait_for_function("""() => /^\\/works\\/\\d+$/.test(location.pathname) ||
             document.querySelector('.container.page .empty__title, .card-grid .work-card__code-text')""", timeout=9000)
@@ -367,20 +454,15 @@ async def visit(context, site, host, path, code):
                 return [], '', page.url
             await matches.first.click()
             await page.wait_for_url(re.compile(r'^https://fanza\.fastcdn\.dpdns\.org/works/\d+$'))
-        try:
-            await page.locator('.magnet-section .magnet-row__copy').first.wait_for(timeout=10000)
-        except BrowserError:
-            if blocked:
-                log.warning('%s %s blocked by API responses: %s', site, code, blocked)
-                raise HTTPException(502, '站点限制了本机访问，需要登录会话或稍后重试') from None
-            return [], '', page.url
-    else:
-        try:
-            await page.locator('.detail-hero button.copy-btn').first.wait_for(timeout=10000)
-        except BrowserError:
-            if await page.locator('.gate-body').count():
-                raise HTTPException(502, '站点未通过年龄确认，请先在数据源里保存登录 Cookie') from None
-            return [], '', page.url
+    selector = '.magnet-section .magnet-row__copy' if site == 'fanza' else '.detail-hero button.copy-btn'
+    try:
+        await page.locator(selector).first.wait_for(timeout=10000)
+    except BrowserTimeout:
+        if blocked:
+            raise HTTPException(502, f'站点接口请求失败（HTTP {blocked[-1]}）') from None
+        if site == 'ltxlib' and await page.locator('.gate-body').count():
+            raise HTTPException(502, '站点要求年龄确认') from None
+        raise HTTPException(504, '资源页面加载超时') from None
     if urlsplit(page.url).hostname != host:
         raise HTTPException(502, '站点跳转异常')
     items = normalize(site, code, await page.evaluate(COLLECT, {'site': site}))
@@ -402,17 +484,22 @@ async def search(site: str, keyword: str = ''):
     if os.getenv('LTX_SNAPSHOT_ONLY') == '1':
         return {'data': [], 'mode': 'snapshot_miss'}
     try:
-        if site == 'fanza' and API_URL:
+        if site == 'fanza':
             items = await fanza_search(code)
         else:
             if os.getenv('LTX_SESSION_DIR') and not session_cookie(site):
                 return {'data': [], 'mode': 'snapshot_miss'}
             async with asyncio.timeout(DEADLINE), SLOTS:
                 items = await live(site, code)
+    except DetailPageMissing:
+        return {'data': [], 'mode': 'page_missing'}
     except HTTPException as error:
         log.warning('%s %s failed HTTP %s: %s (%.2fs)', site, code, error.status_code,
                     error.detail, time.monotonic() - started)
         raise
+    except TimeoutError as error:
+        log.warning('%s %s timed out', site, code)
+        raise HTTPException(504, '资源页面加载超时') from error
     except Exception as error:
         log.warning('%s %s failed: %s: %s (%.2fs)', site, code,
                     type(error).__name__, error, time.monotonic() - started)

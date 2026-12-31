@@ -10,6 +10,37 @@ import httpx
 from app.aggregation import canonical_btih, dedup_key
 from app.resource_metadata import label_values, category_ids
 
+SITE_URLS = {f'http://bm-bt-sites:27831/{site}/search': site for site in ('fanza', 'ltxlib')}
+
+
+def source_error(source, response):
+    fallback = f"HTTP {response.status_code}"
+    if source.url not in SITE_URLS or source.source_type != "generic":
+        return fallback
+    if response.status_code == 504:
+        return "资源页面加载超时，请稍后再试"
+    try:
+        body = response.json()
+    except ValueError:
+        return fallback
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if not isinstance(detail, str):
+        return fallback
+    # Only expose known messages, never arbitrary upstream text.
+    if "HTTP 403" in detail:
+        return "源站拒绝访问（HTTP 403）"
+    if "HTTP 401" in detail:
+        return "源站要求登录（HTTP 401）"
+    if "HTTP 429" in detail:
+        return "源站限制请求频率（HTTP 429）"
+    if "HTTP 404" in detail:
+        return "源站搜索页面不存在（HTTP 404）"
+    if "年龄确认" in detail:
+        return "源站要求年龄确认"
+    if "校验" in detail:
+        return "源站验证未通过"
+    return fallback
+
 
 def jackett_path(source, suffix=""):
     return source.url.rstrip("/") + "/api/v2.0/indexers/" + quote(source.jackett_indexer, safe="") + "/results" + suffix
@@ -150,6 +181,8 @@ async def fetch_source(client, source, keyword):
                   latency_ms=0, count=0, error=None, items=[], indexers=[], skipped_count=0)
     try:
         async with asyncio.timeout(source.timeout):
+            if source.source_type == "generic" and source.url in SITE_URLS:
+                result["site_adapter"] = SITE_URLS[source.url]
             if source.source_type == "jackett":
                 if not keyword.strip():
                     result.update(success=True, outcome="complete")
@@ -164,7 +197,7 @@ async def fetch_source(client, source, keyword):
                 response = await client.get(source.url, params={source.keyword_field: keyword}, headers=source.headers, timeout=source.timeout)
             result["status_code"] = response.status_code
             if response.status_code != 200:
-                result["error"] = f"HTTP {response.status_code}"
+                result["error"] = source_error(source, response)
                 return result
             try:
                 value = response.json()
@@ -174,6 +207,10 @@ async def fetch_source(client, source, keyword):
                 result.update(parse_jackett(value))
             else:
                 items = value.get("data") if isinstance(value, dict) else value
+                if "site_adapter" in result and isinstance(value, dict):
+                    mode = value.get("mode")
+                    if mode in ("snapshot", "snapshot_miss", "page_missing", "live"):
+                        result["mode"] = mode
                 if not isinstance(items, list) or any(not isinstance(i, dict) for i in items):
                     raise ValueError("上游响应应为数组或包含 data 数组的对象")
                 result.update(items=normalize_generic_items(items, source), success=True, outcome="complete")

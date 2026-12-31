@@ -1733,6 +1733,25 @@
       name.append(el("strong", "", d.name || "未命名数据源"));
       if (!d.success && d.error)
         name.append(el("span", "metric-error", d.error));
+      if (d.site_adapter) {
+        const modes = {
+          snapshot: "快照命中",
+          snapshot_miss: "快照未命中，未执行实时查询",
+          page_missing: "源站详情页返回 404",
+          live: "实时查询",
+        };
+        if (modes[d.mode]) name.append(el("span", "small muted", modes[d.mode]));
+        if (!d.success || !d.count) {
+          const link = el("a", "text-link", "在源站查看");
+          const code = state.keyword.trim().toUpperCase();
+          link.href = d.site_adapter === "fanza" ? "https://fanza.fastcdn.dpdns.org/" : "https://ltxlib.dpdns.org/";
+          if (/^[A-Z0-9]{2,12}-[0-9]{2,9}$/.test(code))
+            link.href += d.site_adapter === "fanza" ? "search?q=" + code : "movie/" + code;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          name.append(link);
+        }
+      }
       const status = el(
         "span",
         "source-state " + (d.outcome === "partial" ? "state-partial" : d.success ? "state-success" : "state-failed"),
